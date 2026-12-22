@@ -33,7 +33,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "0.4"
+#define VERSION "0.5"
 #define USB_VENDOR "33fa"
 #define USB_PRODUCT "0010"
 
@@ -46,6 +46,7 @@
 #define ERR_CONTROLLER_BUSY 0x3a
 
 #define ACQUIRE_TIMEOUT_MS 15000
+#define REACQUIRE_TIMEOUT_MS 10000 /* after that the adapter counts as gone */
 #define RETRY_MS 5 /* short: bluetoothd races us for a new adapter */
 #define PACKET_MAX 4096
 #define DONE_LEN 15 /* injected Read Remote Features Complete event */
@@ -218,10 +219,8 @@ struct acquire_ops {
  * has already powered it (take it down). ERFKILL means a saved software block,
  * which systemd-rfkill may restore late.
  */
-static int acquire(const struct acquire_ops *ops, void *ctx)
+static int acquire(const struct acquire_ops *ops, void *ctx, long deadline)
 {
-	long deadline = ops->now_ms(ctx) + ACQUIRE_TIMEOUT_MS;
-
 	for (;;) {
 		int err = ops->bind(ctx), failed;
 
@@ -254,7 +253,101 @@ static int acquire(const struct acquire_ops *ops, void *ctx)
 	}
 }
 
+/* ---- session ---------------------------------------------------------- */
+
+struct session_ops {
+	const struct acquire_ops *acquire;
+	int (*find)(void *ctx);		/* hci index of the adapter, or -1 */
+	int (*open)(void *ctx, int index);	/* new HCI socket: 0 or errno */
+	void (*close)(void *ctx);	/* close the HCI socket */
+	int (*vhci_open)(void *ctx);	/* create the virtual adapter: 0 or -1 */
+	void (*vhci_close)(void *ctx);	/* remove it, if there is one */
+	void (*ready)(void *ctx);
+	enum relay_end (*relay)(void *ctx);
+};
+
+/*
+ * Find the adapter and take it over. The index changes when the adapter is
+ * re-registered, and a dying one can still be listed, so look it up each time.
+ */
+static int take(const struct session_ops *ops, void *ctx, int timeout_ms)
+{
+	long deadline = ops->acquire->now_ms(ctx) + timeout_ms;
+
+	for (;;) {
+		int index = ops->find(ctx), err = ENODEV;
+
+		if (index >= 0) {
+			err = ops->open(ctx, index);
+			if (!err)
+				err = acquire(ops->acquire, ctx, deadline);
+			if (!err)
+				return 0;
+			ops->close(ctx);
+			if (err == ECANCELED || err == EPERM)
+				return err;
+		}
+		if (ops->acquire->now_ms(ctx) >= deadline)
+			return err;
+		if (ops->acquire->sleep_ms(ctx, RETRY_MS))
+			return ECANCELED;
+	}
+}
+
+/*
+ * Relay until a signal or until the adapter stays away. Returns RELAY_STOPPED
+ * or RELAY_GONE; all devices are closed on return.
+ *
+ * When the adapter is re-registered (resume, USB reset), the old virtual one
+ * stays registered until the new one is ours. Both have the same address, so
+ * bluetoothd rejects the new adapter and cannot send it the commands that hang
+ * it.
+ */
+static enum relay_end serve(const struct session_ops *ops, void *ctx)
+{
+	int timeout = ACQUIRE_TIMEOUT_MS, ready = 0;
+	enum relay_end end = RELAY_GONE;
+
+	for (;;) {
+		int err = take(ops, ctx, timeout);
+
+		if (err) {
+			if (err == ECANCELED)
+				end = RELAY_STOPPED;
+			else if (err == ENODEV)
+				printf("adapter did not come back\n");
+			else
+				printf("error: cannot take the adapter: %s\n",
+				       strerror(err));
+			break;
+		}
+		/* Old one first: bluetoothd would reject a second virtual one. */
+		ops->vhci_close(ctx);
+		if (ops->vhci_open(ctx)) {
+			ops->close(ctx);
+			break;
+		}
+		if (!ready)
+			ops->ready(ctx);
+		ready = 1;
+		end = ops->relay(ctx);
+		if (end == RELAY_STOPPED)
+			break;
+		ops->close(ctx); /* frees the old hci index */
+		printf("waiting for the adapter to come back\n");
+		timeout = REACQUIRE_TIMEOUT_MS;
+	}
+	/*
+	 * Virtual first: bluetoothd rejects the real adapter while the virtual
+	 * one is still registered.
+	 */
+	ops->vhci_close(ctx);
+	ops->close(ctx);
+	return end;
+}
+
 struct adapter {
+	int vhci;
 	int sock;
 	int index;
 	int stop_fd;
@@ -459,11 +552,78 @@ static int exit_status(int present)
 	return 0;
 }
 
+static int session_find(void *ctx)
+{
+	(void)ctx;
+	return find_adapter();
+}
+
+static int session_open(void *ctx, int index)
+{
+	struct adapter *a = ctx;
+
+	a->index = index;
+	a->sock = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+	return a->sock < 0 ? errno : 0;
+}
+
+static void session_close(void *ctx)
+{
+	struct adapter *a = ctx;
+
+	if (a->sock >= 0)
+		close(a->sock);
+	a->sock = -1;
+}
+
+static int session_vhci_open(void *ctx)
+{
+	struct adapter *a = ctx;
+	int vindex;
+
+	a->vhci = open_vhci(&vindex);
+	if (a->vhci < 0)
+		return -1;
+	printf("relaying hci%d (real) <-> hci%d (virtual)\n", a->index, vindex);
+	return 0;
+}
+
+static void session_vhci_close(void *ctx)
+{
+	struct adapter *a = ctx;
+
+	if (a->vhci >= 0)
+		close(a->vhci);
+	a->vhci = -1;
+}
+
+static void session_ready(void *ctx)
+{
+	(void)ctx;
+	notify_ready();
+}
+
+static enum relay_end session_relay(void *ctx)
+{
+	struct adapter *a = ctx;
+
+	return relay(a->sock, a->vhci, a->stop_fd);
+}
+
+static const struct session_ops session_ops = {
+	.acquire = &adapter_ops,
+	.find = session_find,
+	.open = session_open,
+	.close = session_close,
+	.vhci_open = session_vhci_open,
+	.vhci_close = session_vhci_close,
+	.ready = session_ready,
+	.relay = session_relay,
+};
+
 int main(int argc, char **argv)
 {
-	struct adapter adapter;
-	enum relay_end end = RELAY_GONE;
-	int vhci = -1, vindex, err;
+	struct adapter adapter = { .vhci = -1, .sock = -1 };
 	sigset_t signals;
 
 	(void)argv;
@@ -485,41 +645,12 @@ int main(int argc, char **argv)
 	}
 
 	printf("barrot-proxy %s\n", VERSION);
-	adapter.index = find_adapter();
-	if (adapter.index < 0) {
+	if (find_adapter() < 0) {
 		printf("no %s:%s adapter, nothing to do\n", USB_VENDOR,
 		       USB_PRODUCT);
 		return 0;
 	}
-
-	adapter.sock = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
-	if (adapter.sock < 0) {
-		printf("error: HCI socket: %s\n", strerror(errno));
-	} else {
-		err = acquire(&adapter_ops, &adapter);
-		if (err == ECANCELED) {
-			end = RELAY_STOPPED;
-		} else if (err) {
-			printf("error: cannot take hci%d: %s\n", adapter.index,
-			       strerror(err));
-		} else if ((vhci = open_vhci(&vindex)) >= 0) {
-			notify_ready();
-			printf("relaying hci%d (real) <-> hci%d (virtual)\n",
-			       adapter.index, vindex);
-			end = relay(adapter.sock, vhci, adapter.stop_fd);
-		}
-	}
-
-	/*
-	 * Release both now: an open socket keeps the old hci index reserved.
-	 * Virtual first: both have the same address, and bluetoothd rejects the
-	 * real adapter while the virtual one is still registered.
-	 */
-	if (vhci >= 0)
-		close(vhci);
-	if (adapter.sock >= 0)
-		close(adapter.sock);
-	if (end == RELAY_STOPPED)
+	if (serve(&session_ops, &adapter) == RELAY_STOPPED)
 		return 0;
 
 	usleep(500000); /* let sysfs catch up after an unplug */

@@ -132,7 +132,7 @@ static void test_acquire(void)
 
 #define RUN(want, ...) do { \
 	f = (struct fake){ __VA_ARGS__ }; \
-	CHECK(acquire(&fake_ops, &f) == (want)); \
+	CHECK(acquire(&fake_ops, &f, ACQUIRE_TIMEOUT_MS) == (want)); \
 } while (0)
 
 	RUN(0, .results = { 0 }, .count = 1);
@@ -183,6 +183,112 @@ static void test_unchanged(void)
 	unchanged(&r, "020e0c01032000fff9010000000000");	/* not an event */
 }
 
+/* ---- session: order of operations across adapter losses --------------- */
+
+struct world {
+	struct fake f;		/* first: the acquire fakes take a struct world */
+	char log[64];
+	int finds[8], nfinds, find_at;	/* the last value repeats */
+	int losses, vhci, vhci_fails;
+};
+
+static void note(struct world *w, char c)
+{
+	size_t n = strlen(w->log);
+
+	CHECK(n + 1 < sizeof(w->log));
+	w->log[n] = c;
+}
+
+static int w_find(void *ctx)
+{
+	struct world *w = ctx;
+	int i = w->find_at < w->nfinds - 1 ? w->find_at++ : w->nfinds - 1;
+
+	return w->finds[i];
+}
+
+static int w_open(void *ctx, int index) { (void)index; note(ctx, 'o'); return 0; }
+static void w_close(void *ctx) { note(ctx, 'c'); }
+static void w_ready(void *ctx) { note(ctx, 'N'); }
+
+static int w_vhci_open(void *ctx)
+{
+	struct world *w = ctx;
+
+	CHECK(!w->vhci);	/* never two virtual adapters */
+	if (w->vhci_fails)
+		return -1;
+	w->vhci = 1;
+	note(w, 'V');
+	return 0;
+}
+
+static void w_vhci_close(void *ctx)
+{
+	struct world *w = ctx;
+
+	if (w->vhci)
+		note(w, 'v');
+	w->vhci = 0;
+}
+
+static enum relay_end w_relay(void *ctx)
+{
+	struct world *w = ctx;
+
+	note(w, 'R');
+	return w->losses-- > 0 ? RELAY_GONE : RELAY_STOPPED;
+}
+
+static const struct session_ops world_ops = {
+	&fake_ops, w_find, w_open, w_close, w_vhci_open, w_vhci_close,
+	w_ready, w_relay,
+};
+
+static void test_session(void)
+{
+	struct world w;
+
+#define WORLD(...) do { w = (struct world){ __VA_ARGS__ }; } while (0)
+	/* Two losses, the index changing: the old vhci goes only after bind. */
+	WORLD(.f = { .results = { 0 }, .count = 1 },
+	      .finds = { 0, -1, 2, 1 }, .nfinds = 4, .losses = 2);
+	CHECK(serve(&world_ops, &w) == RELAY_STOPPED);
+	CHECK(!strcmp(w.log, "oVNRcovVRcovVRvc"));
+
+	/* The dying adapter is still listed: ENODEV, then success. */
+	WORLD(.f = { .results = { ENODEV, 0 }, .count = 2 },
+	      .finds = { 0 }, .nfinds = 1);
+	CHECK(serve(&world_ops, &w) == RELAY_STOPPED);
+	CHECK(!strcmp(w.log, "ocoVNRvc"));
+
+	/* Unplugged for good: the guard stays until the timeout. */
+	WORLD(.f = { .results = { 0 }, .count = 1 },
+	      .finds = { 0, -1 }, .nfinds = 2, .losses = 1);
+	CHECK(serve(&world_ops, &w) == RELAY_GONE);
+	CHECK(!strcmp(w.log, "oVNRcvc"));
+	CHECK(w.f.now >= REACQUIRE_TIMEOUT_MS);
+
+	/* Signal while waiting. */
+	WORLD(.f = { .results = { 0 }, .count = 1, .stop = 1 },
+	      .finds = { 0, -1 }, .nfinds = 2, .losses = 1);
+	CHECK(serve(&world_ops, &w) == RELAY_STOPPED);
+	CHECK(!strcmp(w.log, "oVNRcvc"));
+
+	/* Not permitted is fatal at once; a failed vhci closes the socket. */
+	WORLD(.f = { .results = { EPERM }, .count = 1 },
+	      .finds = { 0 }, .nfinds = 1);
+	CHECK(serve(&world_ops, &w) == RELAY_GONE);
+	CHECK(!strcmp(w.log, "occ") && !w.f.now);
+
+	WORLD(.f = { .results = { 0 }, .count = 1 },
+	      .finds = { 0 }, .nfinds = 1, .vhci_fails = 1);
+	CHECK(serve(&world_ops, &w) == RELAY_GONE);
+	CHECK(!strcmp(w.log, "occ"));
+#undef WORLD
+}
+
 int main(void)
 {
 	uint8_t busy[] = { 0x04, 0x0f, 0x04, 0x3a, 0x01, 0x16, 0x20 };
@@ -206,6 +312,7 @@ int main(void)
 	test_relay(0);
 	test_relay(1);
 	test_acquire();
+	test_session();
 	CHECK(exit_status(0) && exit_status(1) && !exit_status(-1));
 	puts("C tests passed");
 	return 0;

@@ -74,17 +74,26 @@ adapter goes back to disconnecting.
 ## What is tested
 
 - Adapter `33fa:0010`, bcdDevice 88.91, Linux 7.3.9 (CachyOS)
-- Xbox One controller (model 1708): pairing and input, in short manual sessions.
+- Xbox One controller (model 1708): pairing, input and reconnection, in short
+  manual sessions
+- Automatic start with systemd and udev
+- Version 0.5: the adapter reconnecting over USB (twice) and one suspend and
+  resume (about 2.5 minutes asleep); the controller reconnected each time
 
 The "Controller Busy" edit is covered by the offline tests only; the error has
 not occurred in a live run.
 
-Not tested yet: long sessions with this version, automatic start, suspend and
-resume, audio devices and headset microphones, `33fa:0012`, other
-distributions.
+Once, during these tests, the adapter stopped answering a legacy scan command
+(`0x200c tx timeout`). In that session the Bluetooth daemon had reached the
+adapter before the proxy, and another USB device on the same machine was failing
+to enumerate. The cause is not known.
 
-On hot-plug, the Bluetooth daemon can occasionally reach the adapter before the
-proxy does. If the adapter starts disconnecting, plug it in again.
+Not tested yet: long sessions, long or repeated suspend, cold boot, audio
+devices and headset microphones, `33fa:0012`, other distributions.
+
+On a fresh plug-in, the Bluetooth daemon can occasionally reach the adapter
+before the proxy does. The proxy is expected to recover by itself after the USB
+reset. If it does not, unplug the adapter, wait a few seconds and plug it in.
 
 ## Credits
 
