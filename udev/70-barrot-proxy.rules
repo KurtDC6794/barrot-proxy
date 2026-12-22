@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Start the HCI proxy when a UGREEN/Barrot 33fa:0010 adapter appears.
+ACTION=="add", SUBSYSTEM=="bluetooth", ENV{DEVTYPE}=="host", ATTRS{idVendor}=="33fa", ATTRS{idProduct}=="0010", TAG+="systemd", ENV{SYSTEMD_WANTS}+="barrot-proxy.service"
